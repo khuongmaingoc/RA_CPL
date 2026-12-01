@@ -1,0 +1,15 @@
+# Thí nghiệm có kiểm soát: cố ý làm hỏng một phần cặp radar–quang học để kiểm chứng
+# rằng trọng số độ tin cậy giảm việc "học sai" từ cặp không phù hợp.
+# Ví dụ: python scripts/pretrain.py --config configs/corruption.yaml --set pretrain.reliability.mode=uniform
+_base_: default.yaml
+
+pretrain:
+  corruption:
+    cloud_rate: 0.3            # tỉ lệ cặp bị chèn mây/bóng mây nhân tạo
+    cloud_cover: [0.2, 0.7]
+    cloud_opacity: [0.6, 1.0]  # <0.5 ~ mây mỏng, khó phát hiện bằng heuristic
+    mismatch_rate: 0.3         # tỉ lệ cặp có mặt nước quang học bị thay đổi (mô phỏng lệch thời gian)
+    mismatch_dt: [5.0, 15.0]
+    mismatch_radius: [4, 16]
+    report_dt: true            # false: mô hình KHÔNG biết Δt thật (kiểm tra độ bền)
+    seed: 1234

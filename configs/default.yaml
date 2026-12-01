@@ -1,0 +1,98 @@
+# =====================================================================
+# RA-CPL: Reliability-Aware Cross-Modal Predictive Learning
+# Cấu hình mặc định (dữ liệu thật: Sen1Floods11 + S1S2-Water)
+# Ghi đè từ dòng lệnh:  --set pretrain.reliability.mode=uniform
+# =====================================================================
+seed: 42
+device: auto            # auto | cpu | cuda
+
+data:
+  quality_source: heuristic     # heuristic | mask | mask_and_heuristic | none
+  sen1floods11:
+    root: data/sen1floods11     # thư mục chứa v1.1/
+    data_dir: null              # mặc định {root}/v1.1/data/flood_events/HandLabeled
+    splits_dir: null            # mặc định {root}/v1.1/splits/flood_handlabeled
+    dt_csv: null                # CSV (chip|event, dt_days); nếu null thử đọc metadata geojson
+    default_dt_days: 1.0        # dùng khi không tìm được ngày chụp
+  s1s2water:
+    index_csv: data/s1s2water_tiles/index.csv   # do scripts/prepare_s1s2water.py tạo
+  synthetic:
+    n_train: 512
+    n_valid: 64
+    n_test: 128
+    size: 256
+    n_events: 8
+    test_events: [6, 7]
+    cloud_prob: 0.4
+    max_dt_days: 12.0
+
+model:
+  widths: [32, 64, 128, 256, 384]   # stride 1, 2, 4, 8, 16
+  depths: [1, 2, 2, 2, 2]
+  feat_level: -1                    # mức đặc trưng dùng cho học dự đoán (-1 = stride 16)
+  predictor: {dim: 256, depth: 4, heads: 8}
+  decoder_dropout: 0.1
+
+# ---------------------------------------------------------------------
+# Bước 1 + 2: tiền huấn luyện dự đoán liên phương thức (KHÔNG dùng nhãn)
+# ---------------------------------------------------------------------
+pretrain:
+  sources:
+    - {type: s1s2water, splits: [train]}
+    - {type: sen1floods11, splits: [train, valid]}   # tuyệt đối không dùng test/bolivia
+  crop: 256
+  batch_size: 32
+  epochs: 100
+  max_steps: null
+  lr: 5.0e-4
+  weight_decay: 0.05
+  warmup_epochs: 5
+  ema: [0.996, 1.0]
+  mask_ratio: 0.5
+  mask_block: [1, 4]           # kích thước khối che (đơn vị: ô stride-16)
+  visible_weight: 0.5          # trọng số dự đoán tại ô radar không bị che (dịch chéo)
+  lambda_intra: 0.5            # JEPA nội quang học (giữ nhánh quang học học tốt)
+  lambda_idx: 0.2              # phụ trợ: dự đoán MNDWI trung bình của ô
+  lambda_var: 0.1              # chống sụp đổ biểu diễn (VICReg-variance)
+  grad_clip: 3.0
+  num_workers: 4
+  amp: true
+  log_every: 20
+  corruption: null             # thí nghiệm có kiểm soát, xem configs/corruption.yaml
+  reliability:
+    mode: full                 # uniform | quality | temporal | full | hard | adaptive | full_adaptive
+    alpha: 1.0                 # w_q = q^alpha
+    q_min: 0.0                 # q < q_min -> 0
+    tau_global_days: 10.0      # suy giảm toàn ảnh theo Δt
+    tau_boundary_days: 2.0     # suy giảm mạnh hơn ở vùng biên nước/đất (<=0 để tắt)
+    boundary_radius: 4
+    hard_cloud_frac: 0.2       # baseline lọc cứng
+    hard_dt_days: 3.0
+    adaptive_beta: 2.0         # baseline/biến thể tự thích nghi theo mất mát (small-loss)
+    adaptive_warmup_epochs: 10
+    normalize: weight          # weight: chia tổng trọng số | count: chia số ô
+
+# ---------------------------------------------------------------------
+# Bước 3: tinh chỉnh U-Net chỉ dùng radar
+# ---------------------------------------------------------------------
+finetune:
+  dataset: sen1floods11
+  train_split: train
+  val_split: valid
+  test_splits: [test, bolivia]   # bolivia = sự kiện lũ không có trong huấn luyện
+  label_fraction: 1.0            # 0.1 | 0.25 | 1.0
+  stratify_by_event: true
+  crop: 256
+  batch_size: 16
+  max_steps: 4000                # cố định số bước cho mọi tỉ lệ nhãn -> so sánh công bằng
+  eval_every: 200
+  lr: 1.0e-3
+  encoder_lr_mult: 0.3
+  weight_decay: 1.0e-4
+  warmup_steps: 200
+  freeze_encoder_steps: 0
+  bce_pos_weight: 1.0
+  dice_weight: 1.0
+  threshold: 0.5
+  num_workers: 4
+  amp: true

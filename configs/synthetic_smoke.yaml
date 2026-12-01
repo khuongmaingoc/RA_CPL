@@ -1,0 +1,30 @@
+# Chạy thử toàn bộ quy trình bằng dữ liệu tổng hợp (không cần tải dữ liệu, chạy được trên CPU)
+_base_: default.yaml
+
+data:
+  synthetic: {n_train: 64, n_valid: 16, n_test: 32, size: 128}
+
+model:
+  widths: [16, 32, 64, 96, 128]
+  depths: [1, 1, 1, 1, 1]
+  predictor: {dim: 64, depth: 2, heads: 4}
+
+pretrain:
+  sources: [{type: synthetic, splits: [train, valid]}]
+  crop: 128
+  batch_size: 8
+  epochs: 2
+  warmup_epochs: 1
+  num_workers: 0
+  log_every: 5
+  reliability: {adaptive_warmup_epochs: 1}
+
+finetune:
+  dataset: synthetic
+  test_splits: [test]
+  crop: 128
+  batch_size: 8
+  max_steps: 60
+  eval_every: 30
+  warmup_steps: 10
+  num_workers: 0
