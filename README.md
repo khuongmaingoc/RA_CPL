@@ -1,0 +1,122 @@
+# RA-CPL — Học dự đoán liên phương thức có xét độ tin cậy để lập bản đồ mặt nước trong sự kiện lũ với ít dữ liệu gán nhãn
+
+*Reliability-Aware Cross-Modal Predictive Learning for Label-Efficient Water Mapping during Flood Events*
+
+- **Huấn luyện:** radar S1 (VV/VH), quang học S2 ghép cặp, chất lượng ảnh, thời điểm chụp và một phần nhỏ nhãn nước.
+- **Vận hành:** chỉ cần radar S1 (VV/VH). Đầu ra gồm xác suất nước, mặt nạ nước và diện tích theo đơn vị hành chính để đưa vào WebAtlas.
+
+## 1. Phương pháp
+
+```
+                 ┌──────────── Bước 1+2: tiền huấn luyện (KHÔNG nhãn) ────────────┐
+ S1 (bị che ô) ─▶ E_radar ─▶ Predictor_x ─▶ ẑ_o ──┐
+                                                  ├─ L_cross = Σ w·‖ẑ_o − LN(z_o)‖² / Σ w
+ S2 (đầy đủ)  ─▶ E_opt^EMA (stop-grad) ─▶ z_o ────┘
+                     ▲ EMA                     w = w_q(mây, bóng, nodata) · w_t(Δt, biên nước)
+ S2 (bị che ô) ─▶ E_opt ─▶ Predictor_o ─▶ L_intra (+ VICReg-var)     + L_idx (MNDWI theo ô)
+                 └────────────────────────────────────────────────────────────────┘
+                 Bước 3: E_radar + U-Net, BCE + Dice, 10/25/100% nhãn → chỉ radar khi vận hành
+```
+
+**Trọng số độ tin cậy** ([ra_cpl/reliability.py](ra_cpl/reliability.py)), tính cho pixel *x* của cặp *i*:
+
+- Chất lượng: w_q(x) = q(x)^α. Trong đó q là độ quang của ảnh quang học (mây, bóng mây, nodata), lấy từ mặt nạ có sẵn hoặc ước lượng heuristic.
+- Thời gian: w_t(x) = exp(−Δt/τ_g) · [1 − b(x)(1 − exp(−Δt/τ_b))]. Trong đó b(x) là vùng biên nước/đất, tính từ MNDWI. Đây là nơi mặt nước thay đổi nhiều nhất khi lũ lên hoặc rút, nên trọng số ở biên giảm nhanh hơn ở các vùng còn lại.
+- Trọng số của mỗi ô token là trung bình w(x) trong ô. Radar được yêu cầu dự đoán cả ô bị che (suy luận không gian) lẫn ô nhìn thấy (dịch chéo phương thức, trọng số `visible_weight`).
+
+Các chế độ đã cài sẵn để so sánh/ablation: `uniform`, `hard` (lọc cứng), `adaptive` (dựa trên mất mát, kiểu học với tương ứng nhiễu), `quality`, `temporal`, `full` (RA-CPL), `full_adaptive`.
+
+## 2. Cài đặt
+
+```bash
+pip install -r requirements.txt      # torch, numpy, pyyaml, rasterio, geopandas
+python scripts/run_experiments.py --config configs/synthetic_smoke.yaml --root runs/smoke --modes uniform full --fractions 0.25 --seeds 0
+```
+Lệnh thứ hai chạy toàn bộ quy trình trên **dữ liệu tổng hợp** (CPU, vài phút). Lệnh này chỉ để kiểm tra mã. **Không báo cáo các số này.**
+
+## 3. Dữ liệu
+
+| Bộ | Vai trò | Ghi chú |
+|---|---|---|
+| Sen1Floods11 (hand-labeled, 446 chip 512²) | tinh chỉnh + kiểm tra | `train/valid/test` + **`bolivia`** (sự kiện không xuất hiện trong huấn luyện), dùng để đánh giá chuyển sang sự kiện mới |
+| S1S2-Water (~165 GB) | tiền huấn luyện (cặp S1–S2) + kiểm tra chéo bộ | chỉ cắt 10.000–20.000 ô 256² |
+| Copernicus Data Space (Việt Nam) | minh họa vận hành | chỉ cần S1 |
+
+```bash
+# Sen1Floods11
+gsutil -m rsync -r gs://sen1floods11/v1.1 data/sen1floods11/v1.1
+# S1S2-Water: tải một phần cảnh từ Zenodo, rồi cắt ô (chia train/valid/test THEO CẢNH)
+python scripts/prepare_s1s2water.py --root data/s1s2water --out data/s1s2water_tiles --max-tiles 15000
+```
+⚠️ **Cần kiểm tra trước khi chạy dữ liệu thật** (tôi chưa xác minh được với bản tải thật):
+- Tên file và thứ tự băng của S1S2-Water: chỉnh `--s1-glob/--s2-glob/--mask-glob/--valid-glob/--s2-bands/--water-values` cho khớp. Script tự đổi S1 tuyến tính sang dB và tự đọc ngày chụp từ JSON hoặc tên file (`YYYYMMDD`).
+- Δt của Sen1Floods11: code thử đọc file metadata geojson. Nếu không đọc được, code sẽ cảnh báo và dùng `default_dt_days`. Nên tự tạo `dt_csv` (cột `chip` hoặc `event`, `dt_days`) để trọng số thời gian có ý nghĩa.
+- Thống kê chuẩn hoá trong [ra_cpl/data/common.py](ra_cpl/data/common.py) (`S1_MEAN/S2_MEAN...`) là giá trị xấp xỉ. Nên tính lại trên tập train.
+- Nếu có mặt nạ mây (SCL, s2cloudless), dùng `data.quality_source=mask` hoặc `mask_and_heuristic` thay cho heuristic.
+
+## 4. Quy trình chạy
+
+```bash
+# Bước 1+2: tiền huấn luyện (mỗi chế độ trọng số một lần)
+python scripts/pretrain.py --config configs/default.yaml --out runs/main/pretrain_full --dump-pair-stats
+# Bước 3: tinh chỉnh với 10% nhãn, seed 0
+python scripts/finetune.py --config configs/default.yaml --pretrained runs/main/pretrain_full/racpl_full.pt \
+    --set finetune.label_fraction=0.1 --seed 0 --out runs/main/ft_full_f0.1_s0
+# Hoặc toàn bộ lưới: 8 phương pháp × {10,25,100}% × 3 seed, kèm bảng results.md
+python scripts/run_experiments.py --config configs/default.yaml --root runs/main
+# Baseline Otsu; kiểm định ghép cặp
+python scripts/baseline_otsu.py --config configs/default.yaml
+python scripts/compare_runs.py --a runs/main/ft_uniform_f0.1_s*/chips_bolivia.csv --b runs/main/ft_full_f0.1_s*/chips_bolivia.csv
+# Chuyển chéo bộ dữ liệu
+python scripts/evaluate.py --checkpoint runs/main/ft_full_f0.1_s0/best.pt --dataset s1s2water --split test
+```
+
+## 5. Vận hành tại Việt Nam → WebAtlas
+
+1. Tải S1 GRD IW từ dataspace.copernicus.eu và xử lý **giống cách xử lý của Sen1Floods11** (tương tự GEE `S1_GRD`). Dùng SNAP `gpt` theo thứ tự `Apply-Orbit-File → ThermalNoiseRemoval → Remove-GRD-Border-Noise → Calibration (σ⁰) → Terrain-Correction (10 m) → LinearToFromdB`, **không lọc speckle** để phân bố dữ liệu khớp với lúc huấn luyện. Kết quả là GeoTIFF 2 băng VV, VH.
+2. Chạy suy luận:
+```bash
+python scripts/infer.py --checkpoint runs/main/ft_full_f1.0_s0/best.pt --s1 data/vn/S1_event_db.tif \
+    --admin data/vn/gadm41_VNM_2.json --admin-name NAME_2 --admin-id GID_2 --out-dir out/event --vectorize \
+    [--permanent-water data/jrc_occurrence.tif] [--pre-event-s1 data/vn/S1_pre_db.tif]
+```
+Đầu ra: `*_water_prob.tif` (float32, có overview), `*_water_mask.tif`, `*_admin_stats.csv/.geojson` (km², EPSG:4326), `*_water.geojson`, `*_summary.json`. Diện tích pixel được tính chính xác cho cả CRS địa lý lẫn CRS phẳng.
+
+## 6. Giao thức thí nghiệm đề xuất (để trả lời câu hỏi nghiên cứu)
+
+**Câu hỏi nghiên cứu:** điều chỉnh mức học theo chất lượng và Δt có giúp radar học hiệu quả hơn khi ít nhãn, và khi chuyển sang sự kiện lũ mới hay không?
+
+| Thí nghiệm | So sánh | Bằng chứng cần có |
+|---|---|---|
+| E1. Hiệu quả nhãn | scratch / uniform / full × 10, 25, 100% | đường cong IoU theo % nhãn; khoảng cách lớn nhất ở 10% |
+| E2. Tổng quát hoá | test vs **bolivia**; Sen1Floods11 → S1S2-Water test | ΔIoU trên Bolivia, kèm CI95 bootstrap (`compare_runs.py`) |
+| E3. Ablation | quality, temporal, full, bỏ biên (`tau_boundary_days=0`), bỏ `lambda_idx`, bỏ `visible_weight` | mỗi thành phần đóng góp gì |
+| E4. Mềm vs cứng vs học | hard, adaptive, full, full_adaptive | trọng số vật lý tốt hơn hoặc bổ sung cho cách lọc dựa trên mất mát |
+| E5. **Làm hỏng có kiểm soát** | `configs/corruption.yaml`, 0–50% cặp hỏng, uniform vs full | IoU của uniform giảm theo tỉ lệ hỏng, full ổn định hơn; `pair_stats.csv` cho thấy cặp hỏng có trọng số thấp (AUROC) |
+| E6. Độ nhạy | τ_g, τ_b, α, mask_ratio | độ bền của siêu tham số |
+
+Chỉ số: IoU nước (chính), F1, mIoU, IoU trung bình theo sự kiện, và ECE/Brier (vì đầu ra là *bản đồ xác suất*). Chạy ≥3 seed và báo trung bình ± độ lệch chuẩn. Tập test và Bolivia **không** được dùng khi tiền huấn luyện; code sẽ báo lỗi nếu cấu hình đưa chúng vào.
+
+**Phạm vi nhãn:** đánh giá chính là *mặt nước tại thời điểm lũ*. Các cột `flood_excl_permanent_km2` / `new_water_vs_pre_km2` chỉ là **ước lượng minh họa**. Muốn khẳng định khả năng phát hiện vùng ngập mới thì cần ảnh trước lũ và nhãn biến động độc lập.
+
+## 7. Đối chiếu tính mới (cần làm trước khi viết bài)
+
+Danh sách dưới đây được viết từ hiểu biết sẵn có, **chưa được tra cứu lại**. Cần kiểm tra từng mục và bổ sung các công trình 2025–2026:
+- Chưng cất quang học → radar cho lũ: *Cross-modal distillation for flood extent mapping*; **TopoDec-KD (2026)** (xung đột giữa hai nguồn ảnh) là công trình gần nhất, cần đọc kỹ.
+- Tiền huấn luyện đa phương thức S1–S2: SSL4EO-S12, CROMA (tương phản + MAE), DeCUR, các mô hình nền tảng dùng masked/JEPA đa phương thức (ví dụ AnySat, Galileo).
+- Học dự đoán trong không gian biểu diễn: I-JEPA và các biến thể cho viễn thám.
+- Tương ứng nhiễu trong học liên phương thức (noisy correspondence, ví dụ NCR) là nền cho baseline `adaptive`.
+
+Điểm khác biệt cần chứng minh: (i) trọng số độ tin cậy **có cơ sở vật lý** (mây, Δt, biên nước) đặt **bên trong mục tiêu dự đoán liên phương thức**, chứ không đặt ở bước chưng cất; (ii) thí nghiệm E4–E5 cho thấy trọng số này giảm việc học sai từ cặp không phù hợp và vượt cả lọc cứng lẫn trọng số học thuần túy.
+
+## 8. Cấu trúc mã
+
+```
+configs/        default.yaml, synthetic_smoke.yaml, corruption.yaml
+ra_cpl/data/    common.py (chuẩn hoá, chất lượng, tăng cường), sen1floods11.py, s1s2water.py,
+                synthetic.py, corruption.py
+ra_cpl/models/  encoder.py (ResNet nhỏ, GroupNorm), predictor.py (Transformer), unet.py, racpl.py
+ra_cpl/         reliability.py, engine.py, losses.py, metrics.py, geo.py
+scripts/        prepare_s1s2water.py, pretrain.py, finetune.py, evaluate.py, infer.py,
+                baseline_otsu.py, compare_runs.py, run_experiments.py
+```
