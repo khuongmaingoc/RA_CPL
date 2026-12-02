@@ -9,13 +9,13 @@ device: auto            # auto | cpu | cuda
 data:
   quality_source: heuristic     # heuristic | mask | mask_and_heuristic | none
   sen1floods11:
-    root: data/sen1floods11     # thư mục chứa v1.1/
+    root: /content/drive/MyDrive/RA-CPL/data/sen1floods11     # data/sen1floods11 - thư mục chứa v1.1/
     data_dir: null              # mặc định {root}/v1.1/data/flood_events/HandLabeled
     splits_dir: null            # mặc định {root}/v1.1/splits/flood_handlabeled
     dt_csv: null                # CSV (chip|event, dt_days); nếu null thử đọc metadata geojson
     default_dt_days: 1.0        # dùng khi không tìm được ngày chụp
   s1s2water:
-    index_csv: data/s1s2water_tiles/index.csv   # do scripts/prepare_s1s2water.py tạo
+    index_csv: /content/drive/MyDrive/RA-CPL/datas1s2water_tiles/index.csv   # data/s1s2water_tiles/index.csv - do scripts/prepare_s1s2water.py tạo
   synthetic:
     n_train: 512
     n_valid: 64
