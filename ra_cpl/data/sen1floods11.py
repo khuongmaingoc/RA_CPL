@@ -37,7 +37,7 @@ def _norm_name(s: str) -> str:
 
 def _parse_date(v):
     try:
-        return datetime.fromisoformat(str(v)[:10])
+        return datetime.fromisoformat(str(v)[:10].replace("/", "-"))  # metadata dùng "2018/02/15"
     except Exception:
         return None
 

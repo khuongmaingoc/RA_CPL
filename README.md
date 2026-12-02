@@ -43,14 +43,25 @@ Lệnh thứ hai chạy toàn bộ quy trình trên **dữ liệu tổng hợp**
 | Copernicus Data Space (Việt Nam) | minh họa vận hành | chỉ cần S1 |
 
 ```bash
-# Sen1Floods11
-gsutil -m rsync -r gs://sen1floods11/v1.1 data/sen1floods11/v1.1
-# S1S2-Water: tải một phần cảnh từ Zenodo, rồi cắt ô (chia train/valid/test THEO CẢNH)
+# Sen1Floods11: phần có nhãn tay ~1,75 GB, không cần gsutil, chạy lại để tải tiếp khi bị ngắt
+python scripts/download_sen1floods11.py --out data/sen1floods11
+# S1S2-Water: KHÔNG cần tải cả 6 zip (~165 GB). Script đọc bên trong zip trên Zenodo (HTTP Range)
+# và chỉ tải các cảnh được chọn (~2–3,4 GB/cảnh, đã bỏ DEM)
+python scripts/download_s1s2water.py --out data/s1s2water --list            # xem 65 cảnh -> scenes.csv
+python scripts/download_s1s2water.py --out data/s1s2water --max-scenes 16   # ~43 GB, đa dạng lớp phủ/Δt
 python scripts/prepare_s1s2water.py --root data/s1s2water --out data/s1s2water_tiles --max-tiles 15000
 ```
-⚠️ **Cần kiểm tra trước khi chạy dữ liệu thật** (tôi chưa xác minh được với bản tải thật):
-- Tên file và thứ tự băng của S1S2-Water: chỉnh `--s1-glob/--s2-glob/--mask-glob/--valid-glob/--s2-bands/--water-values` cho khớp. Script tự đổi S1 tuyến tính sang dB và tự đọc ngày chụp từ JSON hoặc tên file (`YYYYMMDD`).
-- Δt của Sen1Floods11: code thử đọc file metadata geojson. Nếu không đọc được, code sẽ cảnh báo và dùng `default_dt_days`. Nên tự tạo `dt_csv` (cột `chip` hoặc `event`, `dt_days`) để trọng số thời gian có ý nghĩa.
+Đặc điểm S1S2-Water (đã kiểm tra trên bản v1.0.1):
+- **S1 thật khác README gốc**: README ghi "int16, dB×100, 10 m", nhưng file tải về là `uint16`, lưới **29 m** (3786² px), 0 = không có dữ liệu. Từ phân bố nước/đất (VV 192 so với 268 DN) suy ra **dB ≈ DN/10 − 40**: đất ≈ −13 dB, nước ≈ −18…−21 dB. Đây là suy luận thực nghiệm; có thể ghi đè bằng `--s1-encoding a,b`. Script in trung vị VV đất/nước của từng cảnh để kiểm tra.
+- S2 có 6 băng (B2,B3,B4,B8,B11,B12)×10000 ở lưới 10 m. Mặc định (`--grid s1`) cắt ô trên lưới S1 gốc 29 m (S2 lấy trung bình xuống), vì nội suy S1 lên 10 m không thêm thông tin radar. Mỗi cảnh cho tối đa ~196 ô 256², nên cần khoảng 50–65 cảnh để có 10.000–12.000 ô. `--grid s2` cho nhiều ô hơn nhưng radar bị phóng to.
+- Tốc độ Zenodo đo được chỉ ~0,2–0,4 MB/s (mỗi cảnh ~1,8–3,4 GB, tức 1,5–3 giờ). Các file trong zip được nén deflate nên không tải song song một file được. Nên chạy nền qua đêm; lệnh chạy lại sẽ bỏ qua file đã xong.
+- Có **hai mặt nạ nước riêng** cho ngày chụp S1 (`s1_msk`, dùng làm nhãn radar) và ngày chụp S2 (`s2_msk`). Cột `s1s2_disagree` trong `index.csv` là tỉ lệ pixel hai mặt nạ bất đồng, tức **mức không khớp thật** của cặp ảnh. Có thể dùng để kiểm chứng trọng số độ tin cậy (tương quan với trọng số, AUROC).
+- Split train/val/test lấy theo `meta.json` của bộ dữ liệu, chia theo cảnh.
+- **Cả 65 cảnh đều có `flood=False`**: đây là bộ mặt nước nói chung, không phải ảnh sự kiện lũ. Bộ này dùng cho tiền huấn luyện và kiểm tra chéo bộ; đánh giá lũ chính vẫn là Sen1Floods11.
+- Δt dao động **0–22 ngày** (Sen1Floods11 chỉ 0–2 ngày theo sự kiện), nên đây là nguồn chính để chứng minh vai trò của trọng số thời gian.
+
+⚠️ Cần kiểm tra thêm:
+- Δt của Sen1Floods11 đọc tự động từ `Sen1Floods11_Metadata.geojson` (theo sự kiện). Có thể ghi đè bằng `dt_csv` (cột `chip` hoặc `event`, `dt_days`).
 - Thống kê chuẩn hoá trong [ra_cpl/data/common.py](ra_cpl/data/common.py) (`S1_MEAN/S2_MEAN...`) là giá trị xấp xỉ. Nên tính lại trên tập train.
 - Nếu có mặt nạ mây (SCL, s2cloudless), dùng `data.quality_source=mask` hoặc `mask_and_heuristic` thay cho heuristic.
 

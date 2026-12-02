@@ -1,13 +1,21 @@
-"""Cắt S1S2-Water (Zenodo 11278238, ~165 GB) thành 10.000–20.000 ô 256x256 dạng .npz.
+"""Cắt S1S2-Water (đã tải bằng scripts/download_s1s2water.py) thành ô 256x256 dạng .npz.
 
-Có thể chỉ tải một phần các cảnh (theo khu vực) rồi chạy script này. Mỗi cảnh nằm trong một thư mục;
-tên file được dò bằng mẫu glob (MẶC ĐỊNH chỉ là phỏng đoán — kiểm tra lại tên file thật trong bản tải
-về và chỉnh --s1-glob/--s2-glob/--mask-glob/--valid-glob nếu khác).
+Định dạng thật của mỗi cảnh {id}/ (đã kiểm tra trên Zenodo 11278238 v1.0.1):
+  sentinel12_s1_{id}_img.tif    2 băng VV, VH. README gốc ghi "int16, dB x 100" nhưng file thật (v1.0.1)
+                                là uint16, lưới 29 m, nước tối hơn đất ~76 DN -> dB ≈ DN/10 - 40 (suy ra
+                                thực nghiệm, xem --s1-encoding). 0 = không có dữ liệu.
+  sentinel12_s2_{id}_img.tif    6 băng uint16 = B2,B3,B4,B8,B11,B12 x 10000, lưới 10 m
+  sentinel12_s{1,2}_{id}_msk.tif    mặt nạ nước 0/1 theo ngày chụp S1 / S2
+  sentinel12_s{1,2}_{id}_valid.tif  pixel hợp lệ 0/1
+  sentinel12_{id}_meta.json     STAC: properties.split (train/val/test), date_s1, date_s2, landcover
 
-python scripts/prepare_s1s2water.py --root data/s1s2water --out data/s1s2water_tiles --max-tiles 15000 \
-    --val-frac 0.1 --test-frac 0.1
+Mặc định (--grid s1) mọi lớp đưa về lưới S1 gốc 29 m: S2 lấy trung bình, s2_valid lấy min (chỉ hợp lệ
+khi mọi pixel 10 m hợp lệ), s2_msk lấy mode. --grid s2: nội suy S1 song tuyến lên 10 m (không thêm
+thông tin radar). Nhãn huấn luyện radar = s1_msk.
+Mỗi ô ghi thêm label_s2 và tỉ lệ bất đồng s1_msk ≠ s2_msk: thước đo THẬT của việc cặp không khớp
+(dùng để kiểm chứng trọng số độ tin cậy).
 
-Chia train/valid/test THEO CẢNH (không theo ô) để tránh rò rỉ không gian.
+python scripts/prepare_s1s2water.py --root data/s1s2water --out data/s1s2water_tiles --max-tiles 15000
 """
 from __future__ import annotations
 
@@ -16,163 +24,177 @@ import csv
 import glob
 import json
 import os
-import re
 import sys
 from datetime import datetime
 
 import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-import ra_cpl  # noqa: E402,F401  (cấu hình console UTF-8)
+import ra_cpl  # noqa: E402,F401  (console UTF-8)
+
+SPLIT_MAP = {"train": "train", "val": "valid", "valid": "valid", "test": "test"}
 
 
-def find_one(folder, pattern):
-    hits = sorted(glob.glob(os.path.join(folder, pattern)))
-    return hits[0] if hits else None
+def scene_files(folder):
+    sid = os.path.basename(os.path.normpath(folder))
+    f = {k: os.path.join(folder, f"sentinel12_{k.split('_')[0]}_{sid}_{k.split('_')[1]}.tif")
+         for k in ("s1_img", "s2_img", "s1_msk", "s2_msk", "s1_valid", "s2_valid")}
+    f["meta"] = os.path.join(folder, f"sentinel12_{sid}_meta.json")
+    return sid, f
 
 
-def find_dates(folder):
-    """Tìm ngày chụp S1/S2 từ JSON (STAC/metadata) hoặc từ tên file (YYYYMMDD)."""
-    d = {}
-    for jp in glob.glob(os.path.join(folder, "*.json")):
-        try:
-            with open(jp, encoding="utf-8") as f:
-                j = json.load(f)
-        except Exception:  # noqa: BLE001
-            continue
-        props = j.get("properties", j)
-        dt = props.get("datetime") or props.get("date") or props.get("acquisition_date")
-        key = "s1" if "s1" in os.path.basename(jp).lower() else ("s2" if "s2" in os.path.basename(jp).lower() else None)
-        for k, v in props.items():  # các khoá dạng s1_date / s2_datetime
-            kl = k.lower()
-            if "date" in kl and ("s1" in kl or "s2" in kl):
-                d["s1" if "s1" in kl else "s2"] = str(v)[:10]
-        if key and dt:
-            d.setdefault(key, str(dt)[:10])
-    for f in os.listdir(folder):
-        m = re.search(r"(20\d{6})", f)
-        if m:
-            for key in ("s1", "s2"):
-                if key in f.lower():
-                    d.setdefault(key, f"{m.group(1)[:4]}-{m.group(1)[4:6]}-{m.group(1)[6:]}")
+def read_meta(path):
+    if not os.path.exists(path):
+        return {}, None
+    with open(path, encoding="utf-8") as fh:
+        p = json.load(fh).get("properties", {})
     try:
-        return abs((datetime.fromisoformat(d["s2"]) - datetime.fromisoformat(d["s1"])).days)
+        dt = abs((datetime.strptime(p["date_s2"], "%Y%m%d") - datetime.strptime(p["date_s1"], "%Y%m%d")).days)
     except Exception:  # noqa: BLE001
-        return None
+        dt = None
+    return p, dt
 
 
-def read_to_grid(path, ref, bands=None):
-    import rasterio
-    from rasterio.vrt import WarpedVRT
-    with rasterio.open(path) as src:
-        if (src.crs == ref.crs and src.transform == ref.transform and src.width == ref.width
-                and src.height == ref.height):
-            return src.read(bands).astype(np.float32)
-        with WarpedVRT(src, crs=ref.crs, transform=ref.transform, width=ref.width, height=ref.height) as v:
-            return v.read(bands).astype(np.float32)
+def s1_affine(src, enc):
+    """Trả về (a, b) để dB = a*DN + b."""
+    if enc != "auto":
+        a, b = (float(x) for x in enc.split(","))
+        return a, b
+    if src.dtypes[0].startswith("int"):  # int16 dB×100 (đúng như README gốc)
+        return 0.01, 0.0
+    return 0.1, -40.0  # uint16 của bản phát hành v1.0.1 (suy ra thực nghiệm)
+
+
+def tile_frac(a, T):
+    H, W = (a.shape[0] // T) * T, (a.shape[1] // T) * T
+    return a[:H, :W].reshape(H // T, T, W // T, T).mean((1, 3))
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--root", required=True)
     ap.add_argument("--out", required=True)
-    ap.add_argument("--s1-glob", default="*s1*img*.tif")
-    ap.add_argument("--s2-glob", default="*s2*img*.tif")
-    ap.add_argument("--mask-glob", default="*s2*msk*.tif", help="mặt nạ nước (nhãn)")
-    ap.add_argument("--valid-glob", default="*s2*valid*.tif", help="mặt nạ pixel hợp lệ/không mây (nếu có)")
-    ap.add_argument("--s2-bands", default="1,2,3,4,5,6", help="chỉ số băng B2,B3,B4,B8,B11,B12 trong file S2")
-    ap.add_argument("--s1-bands", default="1,2", help="chỉ số băng VV,VH trong file S1")
-    ap.add_argument("--s1-scale", choices=["auto", "db", "linear"], default="auto")
-    ap.add_argument("--water-values", default="1", help="giá trị nhãn là nước, ví dụ '1' hoặc '1,2'")
+    ap.add_argument("--scenes", nargs="*", default=None, help="chỉ xử lý các mã cảnh này")
     ap.add_argument("--tile", type=int, default=256)
     ap.add_argument("--max-tiles", type=int, default=15000)
-    ap.add_argument("--max-per-scene", type=int, default=400)
-    ap.add_argument("--min-valid", type=float, default=0.8)
-    ap.add_argument("--val-frac", type=float, default=0.1)
-    ap.add_argument("--test-frac", type=float, default=0.1)
-    ap.add_argument("--scene-regex", default=None, help="chỉ lấy cảnh có tên khớp (lọc theo khu vực)")
+    ap.add_argument("--max-per-scene", type=int, default=None, help="mặc định = max-tiles / số cảnh")
+    ap.add_argument("--min-valid", type=float, default=0.9)
+    ap.add_argument("--water-tile-frac", type=float, default=0.5,
+                    help="tỉ lệ ô có nước (>=1%% pixel nước) trong mỗi cảnh, tránh toàn ô khô")
+    ap.add_argument("--grid", choices=["s1", "s2"], default="s1", help="lưới tham chiếu khi cắt ô")
+    ap.add_argument("--s1-encoding", default="auto",
+                    help="auto | 'a,b' với dB = a*DN + b (ví dụ 0.1,-40 cho uint16; 0.01,0 cho int16 dB×100)")
     ap.add_argument("--seed", type=int, default=0)
     args = ap.parse_args()
 
     import rasterio
-    os.makedirs(os.path.join(args.out, "tiles"), exist_ok=True)
-    rng = np.random.default_rng(args.seed)
-    scenes = sorted({os.path.dirname(p) for p in glob.glob(os.path.join(args.root, "**", args.s1_glob),
-                                                          recursive=True)})
-    if args.scene_regex:
-        scenes = [s for s in scenes if re.search(args.scene_regex, s)]
-    if not scenes:
-        sys.exit(f"Không tìm thấy cảnh nào với mẫu {args.s1_glob} trong {args.root}")
-    order = rng.permutation(len(scenes))
-    n_val, n_test = int(round(args.val_frac * len(scenes))), int(round(args.test_frac * len(scenes)))
-    split_of = {}
-    for r, i in enumerate(order):
-        split_of[scenes[i]] = "valid" if r < n_val else ("test" if r < n_val + n_test else "train")
-    water_vals = [int(v) for v in args.water_values.split(",")]
-    s1b = [int(b) for b in args.s1_bands.split(",")]
-    s2b = [int(b) for b in args.s2_bands.split(",")]
-    per_scene = min(args.max_per_scene, max(1, args.max_tiles // len(scenes) + 1))
+    from rasterio.enums import Resampling
+    from rasterio.vrt import WarpedVRT
+    from rasterio.windows import Window
 
-    rows, T = [], args.tile
-    for si, folder in enumerate(scenes):
-        f1, f2 = find_one(folder, args.s1_glob), find_one(folder, args.s2_glob)
-        fm, fv = find_one(folder, args.mask_glob), find_one(folder, args.valid_glob)
-        if not (f1 and f2):
-            print(f"  bỏ qua {folder}: thiếu S1 hoặc S2")
-            continue
-        scene = os.path.basename(folder)
-        with rasterio.open(f2) as ref:
-            s2 = ref.read(s2b).astype(np.float32)
-            s1 = read_to_grid(f1, ref, s1b)
-            lab = read_to_grid(fm, ref, 1) if fm else None
-            val = read_to_grid(fv, ref, 1) if fv else None
-        if s2.max() > 2:
-            s2 /= 10000.0
-        med = np.nanmedian(s1[np.isfinite(s1) & (s1 != 0)]) if np.isfinite(s1).any() else -10
-        if args.s1_scale == "linear" or (args.s1_scale == "auto" and 0 < med < 1.5):
-            s1 = np.where(s1 > 0, 10 * np.log10(np.clip(s1, 1e-6, None)), np.nan)
-        s1[s1 == 0] = np.nan
-        label = np.full(s2.shape[1:], -1, np.int8)
-        if lab is not None:
-            label = np.where(np.isin(lab, water_vals), 1, 0).astype(np.int8)
-            label[~np.isfinite(lab)] = -1
-        quality = None
-        if val is not None:  # quy ước: val > 0 là hợp lệ/không mây
-            quality = (val > 0).astype(np.uint8) * 255
-            label[val <= 0] = -1
-        dt = find_dates(folder)
-        H, W = label.shape
-        cands = [(y, x) for y in range(0, H - T + 1, T) for x in range(0, W - T + 1, T)]
-        rng.shuffle(cands)
-        kept = 0
-        for y, x in cands:
-            if kept >= per_scene or len(rows) >= args.max_tiles:
-                break
-            sl = (slice(y, y + T), slice(x, x + T))
-            v = np.isfinite(s1[:, sl[0], sl[1]]).all(0) & (s2[:, sl[0], sl[1]].sum(0) > 0)
-            if v.mean() < args.min_valid:
-                continue
-            name = f"{scene}_{y}_{x}.npz"
-            d = {"s1": s1[:, sl[0], sl[1]].astype(np.float16),
-                 "s2": (np.nan_to_num(s2[:, sl[0], sl[1]]).clip(0, 6.5) * 10000).astype(np.uint16),
-                 "label": label[sl]}
-            if quality is not None:
-                d["quality"] = quality[sl]
-            np.savez_compressed(os.path.join(args.out, "tiles", name), **d)
-            lt = label[sl]
-            rows.append({"path": f"tiles/{name}", "scene": scene, "split": split_of[folder],
-                         "dt_days": "" if dt is None else dt,
-                         "water_frac": f"{(lt == 1).sum() / max(1, (lt >= 0).sum()):.4f}",
-                         "valid_frac": f"{v.mean():.4f}"})
-            kept += 1
-        print(f"[{si + 1}/{len(scenes)}] {scene} ({split_of[folder]}): {kept} ô, Δt={dt}")
+    T = args.tile
+    rng = np.random.default_rng(args.seed)
+    folders = sorted(os.path.dirname(p) for p in glob.glob(os.path.join(args.root, "*", "sentinel12_s2_*_img.tif")))
+    if args.scenes:
+        folders = [f for f in folders if os.path.basename(f) in set(args.scenes)]
+    ready = []
+    for fo in folders:
+        sid, f = scene_files(fo)
+        miss = [k for k in ("s1_img", "s2_img", "s1_msk", "s1_valid", "s2_valid") if not os.path.exists(f[k])]
+        if miss:
+            print(f"  bỏ qua cảnh {sid}: thiếu {miss} (tải chưa xong?)")
+        else:
+            ready.append((sid, f))
+    if not ready:
+        sys.exit(f"Không có cảnh hoàn chỉnh trong {args.root}. Hãy tải trước: "
+                 f"python scripts/download_s1s2water.py --out {args.root}")
+    per_scene = args.max_per_scene or int(np.ceil(args.max_tiles / len(ready)))
+    os.makedirs(os.path.join(args.out, "tiles"), exist_ok=True)
+    print(f"{len(ready)} cảnh, tối đa {per_scene} ô/cảnh, tổng tối đa {args.max_tiles} ô")
+
+    rows = []
+    for si, (sid, f) in enumerate(ready):
+        props, dt = read_meta(f["meta"])
+        split = SPLIT_MAP.get(str(props.get("split", "train")).lower(), "train")
+        ref = f["s1_img"] if args.grid == "s1" else f["s2_img"]
+        with rasterio.open(ref) as r:
+            grid = dict(crs=r.crs, transform=r.transform, width=r.width, height=r.height)
+        with rasterio.open(f["s1_img"]) as r:
+            a_s1, b_s1 = s1_affine(r, args.s1_encoding)
+        up = args.grid == "s2"  # S1 -> 10 m: song tuyến; S2 -> 29 m: trung bình
+
+        def vrt(path, resampling, **kw):
+            src = rasterio.open(path)
+            return src, WarpedVRT(src, resampling=resampling, **grid, **kw)
+
+        def on_grid(path, resampling):
+            src, v = vrt(path, resampling)
+            with src, v:
+                return v.read(1)
+
+        s1v = on_grid(f["s1_valid"], Resampling.nearest if up else Resampling.min) > 0
+        s2v = on_grid(f["s2_valid"], Resampling.nearest if up else Resampling.min) > 0
+        m1 = on_grid(f["s1_msk"], Resampling.nearest if not up else Resampling.mode) > 0
+        m2 = on_grid(f["s2_msk"], Resampling.mode) > 0 if os.path.exists(f["s2_msk"]) else None
+        vfrac = tile_frac((s1v & s2v).astype(np.float32), T)
+        wfrac = tile_frac(m1.astype(np.float32), T)
+        ok = np.argwhere(vfrac >= args.min_valid)
+        wet = [tuple(x) for x in ok if wfrac[tuple(x)] >= 0.01]
+        dry = [tuple(x) for x in ok if wfrac[tuple(x)] < 0.01]
+        rng.shuffle(wet)
+        rng.shuffle(dry)
+        n_wet = min(len(wet), int(round(args.water_tile_frac * per_scene)))
+        pick = wet[:n_wet] + dry[:per_scene - n_wet]
+        if len(pick) < per_scene:
+            pick += wet[n_wet:n_wet + per_scene - len(pick)]
+        pick = pick[:max(0, args.max_tiles - len(rows))]
+
+        s1src, s1vrt = vrt(f["s1_img"], Resampling.bilinear if up else Resampling.nearest, src_nodata=0, nodata=0)
+        s2src, s2vrt = vrt(f["s2_img"], Resampling.nearest if up else Resampling.average, src_nodata=0, nodata=0)
+        db_stats = {0: [], 1: []}
+        with s1src, s1vrt, s2src, s2vrt:
+            for (ty, tx) in pick:
+                y, x = ty * T, tx * T
+                win = Window(x, y, T, T)
+                raw = s1vrt.read(window=win).astype(np.float32)
+                v1 = s1v[y:y + T, x:x + T] & (raw != 0).all(0)
+                s1 = raw * a_s1 + b_s1
+                s1[:, ~v1] = np.nan
+                s2a = s2vrt.read(window=win)
+                v2 = s2v[y:y + T, x:x + T]
+                lab = m1[y:y + T, x:x + T].astype(np.int8)
+                lab[~v1] = -1
+                for c in (0, 1):
+                    if (lab == c).any():
+                        db_stats[c].append(np.median(s1[0][lab == c]))
+                d = {"s1": s1.astype(np.float16), "s2": np.where(v2[None], s2a, 0).astype(np.uint16),
+                     "label": lab, "quality": (v2 * 255).astype(np.uint8)}
+                dis = ""
+                if m2 is not None:
+                    l2 = m2[y:y + T, x:x + T].astype(np.int8)
+                    l2[~v2] = -1
+                    d["label_s2"] = l2
+                    both = v1 & v2
+                    dis = f"{(m1[y:y + T, x:x + T] != m2[y:y + T, x:x + T])[both].mean():.4f}" if both.any() else ""
+                name = f"{sid}_{y}_{x}.npz"
+                np.savez_compressed(os.path.join(args.out, "tiles", name), **d)
+                rows.append({"path": f"tiles/{name}", "scene": sid, "split": split,
+                             "dt_days": "" if dt is None else dt,
+                             "water_frac": f"{(lab == 1).sum() / max(1, (lab >= 0).sum()):.4f}",
+                             "valid_frac": f"{(v1 & v2).mean():.4f}", "s1s2_disagree": dis,
+                             "landcover": props.get("landcover", "")})
+        med = {c: (f"{np.median(v):.1f}" if v else "-") for c, v in db_stats.items()}
+        print(f"    VV trung vị (dB): đất {med[0]}, nước {med[1]}  (kỳ vọng ~ -8..-14 / -18..-25)")
+        print(f"[{si + 1}/{len(ready)}] cảnh {sid} ({split}, Δt={dt}): {len(pick)} ô "
+              f"({min(n_wet, len(pick))} có nước) | tổng {len(rows)}")
         if len(rows) >= args.max_tiles:
             break
-    with open(os.path.join(args.out, "index.csv"), "w", newline="", encoding="utf-8") as f:
-        w = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
+    with open(os.path.join(args.out, "index.csv"), "w", newline="", encoding="utf-8") as fh:
+        w = csv.DictWriter(fh, fieldnames=list(rows[0].keys()))
         w.writeheader()
         w.writerows(rows)
-    print(f"Xong: {len(rows)} ô -> {os.path.join(args.out, 'index.csv')}")
+    from collections import Counter
+    print(f"Xong: {len(rows)} ô {dict(Counter(r['split'] for r in rows))} -> {os.path.join(args.out, 'index.csv')}")
 
 
 if __name__ == "__main__":
