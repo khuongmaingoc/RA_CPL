@@ -1,0 +1,19 @@
+# Data
+data/
+
+# Upload files
+uploads/
+
+# Logs
+logs/
+*.log
+
+# Database
+*.db
+*.sqlite
+
+# Environment
+.env
+
+# Build
+target/
