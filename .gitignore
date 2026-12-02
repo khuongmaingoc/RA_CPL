@@ -1,19 +1,23 @@
-# Data
+# Dataset
 data/
 
-# Upload files
-uploads/
+# Training outputs
+runs/
+
+# Python cache
+__pycache__/
+**/__pycache__/
+
+*.pyc
+*.pyo
+
+# Model files
+*.pt
+*.pth
+*.ckpt
 
 # Logs
-logs/
 *.log
 
-# Database
-*.db
-*.sqlite
-
-# Environment
-.env
-
-# Build
-target/
+# VS Code
+.vscode/
