@@ -93,6 +93,37 @@ python scripts/infer.py --checkpoint runs/main/ft_full_f1.0_s0/best.pt --s1 data
 ```
 Đầu ra: `*_water_prob.tif` (float32, có overview), `*_water_mask.tif`, `*_admin_stats.csv/.geojson` (km², EPSG:4326), `*_water.geojson`, `*_summary.json`. Diện tích pixel được tính chính xác cho cả CRS địa lý lẫn CRS phẳng.
 
+### 5b. Đánh giá zero-shot tại Việt Nam (tổng quát hoá miền, E7)
+
+Mô hình chỉ huấn luyện bằng Sen1Floods11 và S1S2-Water, rồi áp dụng thẳng cho lũ ở Việt Nam mà không có nhãn hay tinh chỉnh nào. Các sự kiện khai báo trong [configs/vietnam_events.yaml](configs/vietnam_events.yaml): Quảng Bình 10/2020, Hà Tĩnh 10/2020, ĐBSCL (An Giang–Đồng Tháp) 9/2018. **Cần đối chiếu khung thời gian với báo cáo thiên tai trước khi công bố.**
+
+```bash
+# 1) Tìm ảnh và ghép cặp S1–S2 trước/trong lũ (không cần tài khoản)
+python scripts/vn_search_pairs.py --events configs/vietnam_events.yaml --out data/vn
+# 2) Tải ảnh đã xử lý sẵn qua Sentinel Hub của CDSE. Cần OAuth client (Dashboard -> User settings -> OAuth clients)
+$env:CDSE_CLIENT_ID="..."; $env:CDSE_CLIENT_SECRET="..."      # PowerShell; không ghi vào mã
+python scripts/vn_fetch.py --root data/vn --dry-run              # xem danh sách ảnh và ước tính PU
+python scripts/vn_fetch.py --root data/vn                        # ~7.300 PU cho cả 3 sự kiện
+# 3) Đánh giá zero-shot, so sánh nhiều mô hình và baseline Otsu
+python scripts/vn_zeroshot.py --root data/vn --out out/vn_zeroshot --otsu --save-maps     --model scratch=runs/main/ft_scratch_f1.0_s0/best.pt uniform=runs/main/ft_uniform_f1.0_s0/best.pt full=runs/main/ft_full_f1.0_s0/best.pt
+python scripts/compare_runs.py --a out/vn_zeroshot/chips_uniform.csv --b out/vn_zeroshot/chips_full.csv
+```
+
+- **Xử lý S1**: σ⁰ ellipsoid, nắn chỉnh địa hình bằng DEM Copernicus 30 m, không lọc speckle, đổi sang dB. Như vậy tương đương GEE `S1_GRD`, cách Sen1Floods11 được tạo, và không cần SNAP. Ảnh trả về dạng UINT16 mã hoá dB để tốn một nửa PU, rồi được giải mã lại thành float32.
+- **Hạn mức**: CDSE miễn phí 10.000 PU/tháng. Mỗi vùng ~48×50 km tốn ~125 PU/ảnh S1 và ~155 PU/ảnh S2. Mặc định script tải mọi ảnh S1 trong lũ, mỗi quỹ đạo thêm một ảnh trước lũ, và ảnh S2 của các cặp có |Δt| ≤ 3 ngày.
+- **Tham chiếu** = MNDWI(S2 L2A) > 0 trên pixel quang mây (SCL). Đây là **nhãn yếu**: nên báo cáo là "độ phù hợp với tham chiếu quang học", không phải độ chính xác tuyệt đối. Nên kiểm tra bằng mắt một số ô, và nếu có thì đối chiếu với sản phẩm Copernicus EMS.
+- **Chỉ số chính** tính trên vùng *không phải nước thường xuyên* (JRC GSW < 90%), vì biển và sông lớn rất dễ nhận ra và làm IoU đẹp giả tạo. Có thêm `recall_new_water` (nước trên vùng JRC < 50%, tức đồng ruộng ngập) và bảng theo lớp ESA WorldCover (`strata.csv`: đất canh tác/lúa, xây dựng, cây gỗ, ...).
+- **Theo |Δt|**: lũ miền Trung lên xuống trong vài ngày, mà ảnh S2 trong lũ thường mây 50–85%. Cặp có |Δt| > 3 ngày được báo riêng theo nhóm Δt và không tính vào chỉ số chính.
+- **Chỉ số không cần nhãn** (dùng được cả khi S2 toàn mây):
+  - `perm_recall` (nước JRC ≥ 90% phải được nhận ra);
+  - đất ổn định bị gán nước ở ảnh trước lũ (cận trên của báo động giả);
+  - tỉ lệ pixel bất định;
+  - diện tích nước mới so với ảnh trước lũ cùng quỹ đạo.
+- **Hạn chế đã biết**:
+  - Ở ĐBSCL, ruộng lúa đang tưới cũng có nước, nên "báo động giả" ở đó chỉ là cận trên.
+  - Đô thị và cây che phủ có tán xạ hai lần (double bounce), nên radar khó thấy nước dưới đó. Xem riêng lớp `xay_dung` / `cay_go`.
+  - SCL có thể bỏ sót mây mỏng.
+
 ## 6. Giao thức thí nghiệm đề xuất (để trả lời câu hỏi nghiên cứu)
 
 **Câu hỏi nghiên cứu:** điều chỉnh mức học theo chất lượng và Δt có giúp radar học hiệu quả hơn khi ít nhãn, và khi chuyển sang sự kiện lũ mới hay không?
@@ -104,6 +135,7 @@ python scripts/infer.py --checkpoint runs/main/ft_full_f1.0_s0/best.pt --s1 data
 | E3. Ablation | quality, temporal, full, bỏ biên (`tau_boundary_days=0`), bỏ `lambda_idx`, bỏ `visible_weight` | mỗi thành phần đóng góp gì |
 | E4. Mềm vs cứng vs học | hard, adaptive, full, full_adaptive | trọng số vật lý tốt hơn hoặc bổ sung cho cách lọc dựa trên mất mát |
 | E5. **Làm hỏng có kiểm soát** | `configs/corruption.yaml`, 0–50% cặp hỏng, uniform vs full | IoU của uniform giảm theo tỉ lệ hỏng, full ổn định hơn; `pair_stats.csv` cho thấy cặp hỏng có trọng số thấp (AUROC) |
+| E7. **Zero-shot Việt Nam** | scratch / uniform / full / Otsu trên Quảng Bình, Hà Tĩnh, ĐBSCL | IoU vùng không thường xuyên, recall nước mới, IoU theo lớp phủ và theo Δt, chỉ số không cần nhãn; CI95 bootstrap |
 | E6. Độ nhạy | τ_g, τ_b, α, mask_ratio | độ bền của siêu tham số |
 
 Chỉ số: IoU nước (chính), F1, mIoU, IoU trung bình theo sự kiện, và ECE/Brier (vì đầu ra là *bản đồ xác suất*). Chạy ≥3 seed và báo trung bình ± độ lệch chuẩn. Tập test và Bolivia **không** được dùng khi tiền huấn luyện; code sẽ báo lỗi nếu cấu hình đưa chúng vào.
@@ -123,11 +155,12 @@ Danh sách dưới đây được viết từ hiểu biết sẵn có, **chưa �
 ## 8. Cấu trúc mã
 
 ```
-configs/        default.yaml, synthetic_smoke.yaml, corruption.yaml
+configs/        default.yaml, synthetic_smoke.yaml, corruption.yaml, vietnam_events.yaml
 ra_cpl/data/    common.py (chuẩn hoá, chất lượng, tăng cường), sen1floods11.py, s1s2water.py,
                 synthetic.py, corruption.py
 ra_cpl/models/  encoder.py (ResNet nhỏ, GroupNorm), predictor.py (Transformer), unet.py, racpl.py
-ra_cpl/         reliability.py, engine.py, losses.py, metrics.py, geo.py
-scripts/        prepare_s1s2water.py, pretrain.py, finetune.py, evaluate.py, infer.py,
+ra_cpl/         reliability.py, engine.py, losses.py, metrics.py, geo.py, cdse.py (CDSE OData + Sentinel Hub)
+scripts/        download_*.py, vn_search_pairs.py, vn_fetch.py, vn_zeroshot.py,
+                prepare_s1s2water.py, pretrain.py, finetune.py, evaluate.py, infer.py,
                 baseline_otsu.py, compare_runs.py, run_experiments.py
 ```

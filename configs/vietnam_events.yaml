@@ -1,0 +1,32 @@
+# Các đợt lũ lịch sử tại Việt Nam dùng để đánh giá ZERO-SHOT (mô hình chưa từng thấy dữ liệu Việt Nam).
+# bbox = [lon_min, lat_min, lon_max, lat_max] (EPSG:4326). Vùng ~0,45° ≈ 48×50 km ≈ 4.800×5.000 px ở 10 m.
+# ⚠️ Khung thời gian lấy theo hiểu biết chung về các đợt lũ. Hãy đối chiếu với báo cáo thiên tai của tỉnh,
+#    VDDMA hoặc Copernicus EMS rồi chỉnh lại trước khi dùng cho bài báo.
+#
+# pre:   ảnh TRƯỚC lũ (mùa khô / đầu mùa) để tách nước thường xuyên và đo báo động giả
+# flood: ảnh TRONG / ngay sau đỉnh lũ
+# Lưu ý vệ tinh: S1B hỏng từ 23/12/2021 nên giai đoạn 2022–2024 chỉ còn S1A (chu kỳ 12 ngày);
+#                S1C hoạt động từ 2025. Vì vậy chọn các đợt lũ 2016–2021 sẽ có nhiều ảnh S1 hơn.
+
+events:
+  qb_2020_10:
+    name: "Quảng Bình — lũ lịch sử tháng 10/2020 (Lệ Thủy, Quảng Ninh, Kiến Giang–Nhật Lệ)"
+    region: mien_trung
+    bbox: [106.45, 17.05, 106.90, 17.50]
+    pre:   ["2020-08-15", "2020-09-30"]
+    flood: ["2020-10-08", "2020-10-31"]
+
+  ht_2020_10:
+    name: "Hà Tĩnh — lũ tháng 10/2020 (Hương Khê, Thạch Hà, Cẩm Xuyên; sông Ngàn Sâu, Rào Cái)"
+    region: mien_trung
+    bbox: [105.80, 18.10, 106.25, 18.55]
+    pre:   ["2020-08-15", "2020-09-30"]
+    flood: ["2020-10-08", "2020-10-31"]
+
+  dbscl_2018_09:
+    name: "ĐBSCL — lũ lớn đầu nguồn 2018 (An Giang, Đồng Tháp: Tứ giác Long Xuyên, Đồng Tháp Mười)"
+    region: dbscl
+    bbox: [105.05, 10.50, 105.50, 10.95]
+    # Trước mùa lũ. Lưu ý ruộng lúa đang được tưới cũng có nước, nên "báo động giả" ở đây chỉ là cận trên.
+    pre:   ["2018-05-01", "2018-06-30"]
+    flood: ["2018-09-10", "2018-10-20"]
